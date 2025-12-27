@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Circular Maze Generator</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <style>
+        body { font-family: Arial; }
+        /* Add some margin to the canvas to look better */
+        canvas { border: 1px solid black; display:block; margin: 20px auto; }
+        /* Hide the unused rectangular inputs */
+        #cols, #rows, #style, label[for="cols"], label[for="rows"], select { display: none; }
+    </style>
+</head>
+
+<body>
+
+    <label for="cols">Width:</label>
+    <input type="number" id="cols" value="20" min="2">
+    <label for="rows">Height:</label>
+    <input type="number" id="rows" value="20" min="2">
+    <select id="style">
+        <option value="normal">Normal</option>
+        <option value="thick">Thick Walls</option>
+    </select>
+    
+    <h3>Circular Maze Settings</h3>
+    <label for="R">Rings (Outer Diameter):</label>
+    <input type="number" id="R" value="15" min="5" max="50">
+
+    <label for="S">Sectors (Segments):</label>
+    <input type="number" id="S" value="30" min="10" max="60">
+
+    <button onclick="generateMaze()">Generate</button>
+    <button onclick="downloadPNG()">PNG</button>
+    <button onclick="downloadPDF()">PDF</button>
+
+    <canvas id="mazeCanvas"></canvas>
+
+    <script>
+    // --- Global Setup ---
+    // Note: The second set of declarations for canvas/ctx was removed.
+    const canvas = document.getElementById("mazeCanvas");
+    const ctx = canvas.getContext("2d");
+
+    // Circular Maze variables
+    let RINGS;
+    let SECTORS;
+    let ringThickness = 20; // Decreased for a tighter maze
+    let mazeGrid = [];
+    let stack = [];
+    let current;
+
+    // --- Helper for drawing a line ---
+    function drawLine(x1, y1, x2, y2) {
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+    }
+    
+    // --- Cell Class for Polar Coordinates ---
+    class Cell {
+        constructor(r, s) {
+            this.r = r;
+            this.s = s;
+            this.visited = false;
+            this.walls = { inner: true, radial: true };
+        }
+
+        getUnvisitedNeighbor() {
+            const neighbors = [];
+
+            // 1. Inner (r-1)
+            if (this.r > 0) {
+                const inner = mazeGrid[this.r - 1][this.s];
+                if (!inner.visited) neighbors.push(inner);
+            }
+
+            // 2. Outer (r+1)
+            if (this.r < RINGS - 1) {
+                const outer = mazeGrid[this.r + 1][this.s];
+                if (!outer.visited) neighbors.push(outer);
+            }
+            
+            // 3. Clockwise (s+1)
+            const clockwise = mazeGrid[this.r][(this.s + 1) % SECTORS];
+            if (!clockwise.visited) neighbors.push(clockwise);
+
+            // 4. Counter-Clockwise (s-1)
+            const counterClockwise = mazeGrid[this.r][(this.s - 1 + SECTORS) % SECTORS];
+            if (!counterClockwise.visited) neighbors.push(counterClockwise);
+            
+            if (neighbors.length > 0) {
+                return neighbors[Math.floor(Math.random() * neighbors.length)];
+            }
+            return null;
+        }
+
+        draw() {
+            const center = canvas.width / 2;
+            const R_inner = this.r * ringThickness;
+            const R_outer = (this.r + 1) * ringThickness;
+            const startAngle = (this.s * 2 * Math.PI) / SECTORS;
+            const endAngle = ((this.s + 1) * 2 * Math.PI) / SECTORS;
+            
+            ctx.strokeStyle = "black";
+            // Use the wall style input (though it's visually hidden for the Rectangular maze)
+            const style = document.getElementById("style").value;
+            ctx.lineWidth = style === "thick" ? 4 : 2; 
+
+            // Draw Inner Ring Wall (Circumference)
+            if (this.walls.inner) {
+                ctx.beginPath();
+                ctx.arc(center, center, R_inner, startAngle, endAngle);
+                ctx.stroke();
+            }
+
+            // Draw Outer Ring Wall (Only for the outermost ring)
+            if (this.r === RINGS - 1) {
+                ctx.beginPath();
+                ctx.arc(center, center, R_outer, startAngle, endAngle);
+                ctx.stroke();
+            }
+
+            // Draw Radial (Sector) Wall - the right side of the cell
+            if (this.walls.radial) {
+                // Polar to Cartesian conversion
+                const x1 = center + R_inner * Math.cos(endAngle);
+                const y1 = center + R_inner * Math.sin(endAngle);
+                const x2 = center + R_outer * Math.cos(endAngle);
+                const y2 = center + R_outer * Math.sin(endAngle);
+                drawLine(x1, y1, x2, y2);
+            }
+        }
+    }
+
+    // --- Wall Removal Logic ---
+    function removeWalls(a, b) {
+        // 1. Moving Radially (same sector)
+        if (a.s === b.s) {
+            if (a.r > b.r) { // a is outer, b is inner
+                a.walls.inner = false;
+            } else { // b is outer, a is inner
+                b.walls.inner = false;
+            }
+        } 
+        // 2. Moving Circumferentially (same ring)
+        else if (a.r === b.r) {
+            let isBoundaryWrap = (a.s === SECTORS - 1 && b.s === 0) || (b.s === SECTORS - 1 && a.s === 0);
+
+            if (isBoundaryWrap) {
+                // Always remove the radial wall of the last sector when crossing the boundary
+                mazeGrid[a.r][SECTORS - 1].walls.radial = false;
+            } else if (a.s < b.s) {
+                a.walls.radial = false;
+            } else { // b.s < a.s
+                b.walls.radial = false;
+            }
+        }
+    }
+
+    // --- Main Generation Function (Renamed to match button) ---
+    function generateMaze() {
+        // 1. Get user input
+        RINGS = +document.getElementById("R").value;
+        SECTORS = +document.getElementById("S").value;
+        
+        // Calculate size for the canvas
+        const totalDiameter = RINGS * ringThickness * 2;
+        canvas.width = totalDiameter + 4; // Add a little padding
+        canvas.height = totalDiameter + 4;
+        
+        // 2. Initialize Grid (Rings x Sectors)
+        mazeGrid = new Array(RINGS);
+        for (let r = 0; r < RINGS; r++) {
+            mazeGrid[r] = new Array(SECTORS);
+            for (let s = 0; s < SECTORS; s++) {
+                mazeGrid[r][s] = new Cell(r, s);
+            }
+        }
+        
+        // 3. Recursive Backtracker Algorithm
+        stack = [];
+        current = mazeGrid[0][0]; // Start at the first sector of the innermost ring
+
+        while(true) {
+            current.visited = true;
+            
+            const next = current.getUnvisitedNeighbor();
+
+            if (next) {
+                stack.push(current);
+                removeWalls(current, next);
+                current = next;
+            } else if (stack.length) {
+                current = stack.pop();
+            } else {
+                break; // Maze is complete
+            }
+        }
+        
+        // 4. Entrance and Exit
+        // Entrance: Remove the inner wall of the innermost cell (center hole)
+        mazeGrid[0][0].walls.inner = false;
+        
+        // Exit: Remove the radial wall of the last sector in the outermost ring
+        mazeGrid[RINGS - 1][SECTORS - 1].walls.radial = false;
+
+        // 5. Drawing
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        
+        // Translate the canvas to center the maze
+        ctx.save();
+        ctx.translate(canvas.width / 2, canvas.height / 2); 
+        ctx.translate(-canvas.width / 2, -canvas.height / 2);
+        
+        for (let r = 0; r < RINGS; r++) {
+            for (let s = 0; s < SECTORS; s++) {
+                mazeGrid[r][s].draw();
+            }
+        }
+        ctx.restore();
+    }
+
+    // --- Download Functions (Modified to call the correct function name) ---
+
+    function downloadPNG() {
+        if (RINGS === undefined) generateMaze(); 
+        const link = document.createElement("a");
+        link.download = "circular_maze.png";
+        link.href = canvas.toDataURL();
+        link.click();
+    }
+
+    function downloadPDF() {
+        if (RINGS === undefined) generateMaze(); 
+        const { jsPDF } = window.jspdf;
+        const pdf = new jsPDF();
+        pdf.addImage(canvas.toDataURL(), "PNG", 10, 10, 180, 180);
+        pdf.save("circular_maze.pdf");
+    }
+
+    // Initialize on page load
+    window.onload = generateMaze;
+
+    </script>
+
+</body>
+</html>
